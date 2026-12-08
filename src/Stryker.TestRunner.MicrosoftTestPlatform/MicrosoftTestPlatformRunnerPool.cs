@@ -96,7 +96,9 @@ public sealed class MicrosoftTestPlatformRunnerPool : ITestRunner
         }
 
         var results = await RunThisAsync(runner => runner.InitialTestAsync(project)).ConfigureAwait(false);
-        _testsFailingInitially = results.FailingTests.GetIdentifiers().ToHashSet();
+        _testsFailingInitially = results.FailingTests.IsEveryTest
+            ? []
+            : results.FailingTests.GetIdentifiers().ToHashSet();
 
         // reset all test processes after the initial test run
         ResetTestProcesses();
@@ -141,8 +143,10 @@ public sealed class MicrosoftTestPlatformRunnerPool : ITestRunner
             {
                 _logger.LogWarning("Coverage test run failed: {Message}", testResult.ResultMessage);
             }
-
-            SetAsideTestsFailingWithoutMutation(testResult.FailingTests.GetIdentifiers());
+            else
+            {
+                SetAsideTestsFailingWithoutMutation(testResult.FailingTests.GetIdentifiers());
+            }
 
             // Reset test processes to trigger coverage file flush (process exit writes coverage)
             ResetTestProcesses();
