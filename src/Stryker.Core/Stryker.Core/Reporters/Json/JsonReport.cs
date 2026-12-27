@@ -3,6 +3,7 @@ using System.Linq;
 using Stryker.Abstractions.Options;
 using Stryker.Abstractions.ProjectComponents;
 using Stryker.Abstractions.Reporting;
+using Stryker.Core.MutantFilters;
 using Stryker.Core.ProjectComponents;
 using Stryker.Core.Reporters.Json.SourceFiles;
 using Stryker.Core.Reporters.Json.TestFiles;
@@ -73,7 +74,8 @@ public class JsonReport : IJsonReport
         if (testProjectsInfo?.TestFiles is not null)
         {
             TestFiles = new Dictionary<string, IJsonTestFile>();
-            foreach (var testFile in testProjectsInfo.TestFiles)
+            // a generated file is only of interest when it holds tests
+            foreach (var testFile in testProjectsInfo.TestFiles.Where(file => file.Tests.Any() || file.SyntaxTree?.IsGenerated() != true))
             {
                 if (TestFiles.TryGetValue(testFile.FilePath, out var jsonFile))
                 {

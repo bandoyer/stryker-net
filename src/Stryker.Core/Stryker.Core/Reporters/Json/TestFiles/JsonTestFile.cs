@@ -33,7 +33,8 @@ public class JsonTestFile : IJsonTestFile
             Tests.Add(new JsonTest(test.Id.ToString())
             {
                 Name = test.Name,
-                Location = new Location(test.Node.GetLocation().GetMappedLineSpan())
+                // not the mapped position: a #line directive points into another file than the reported source
+                Location = new Location(test.Node.GetLocation().GetLineSpan())
             });
         }
     }

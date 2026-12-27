@@ -8,7 +8,6 @@ using Microsoft.CodeAnalysis.CSharp;
 using Stryker.Abstractions;
 using Stryker.Abstractions.Exceptions;
 using Stryker.Abstractions.ProjectComponents;
-using Stryker.Core.MutantFilters;
 using Stryker.Utilities.Buildalyzer;
 
 namespace Stryker.Core.ProjectComponents.TestProjects;
@@ -59,15 +58,13 @@ public sealed class TestProject : IEquatable<ITestProject>, ITestProject
                 encoding: Encoding.UTF32,
                 options: testProjectAnalyzerResult.GetParseOptions());
 
-            if (!syntaxTree.IsGenerated())
+            // generated files are kept, as some test frameworks generate the tests themselves
+            testFiles.Add(new TestFile
             {
-                testFiles.Add(new TestFile
-                {
-                    SyntaxTree = syntaxTree,
-                    FilePath = filePath,
-                    Source = sourceCode
-                });
-            }
+                SyntaxTree = syntaxTree,
+                FilePath = filePath,
+                Source = sourceCode
+            });
         }
 
         TestFiles = testFiles;
