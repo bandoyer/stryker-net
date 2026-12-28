@@ -54,6 +54,12 @@ public class MutationTestExecutor : IMutationTestExecutor
                     string.Join("", result.Messages));
             }
 
+            if (!string.IsNullOrWhiteSpace(result.ResultMessage))
+            {
+                Logger.LogDebug("Test failures for {Mutants}: {NewLine}{Failures}",
+                    string.Join(", ", mutantsToTest.Select(x => x.DisplayName)), Environment.NewLine, result.ResultMessage);
+            }
+
             var remainingMutants = mutantsToTest.Where((m) => m.ResultStatus == MutantStatus.Pending).ToList();
             if (remainingMutants.Count == mutantsToTest.Count)
             {

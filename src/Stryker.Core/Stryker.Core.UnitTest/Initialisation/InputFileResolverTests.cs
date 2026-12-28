@@ -1108,6 +1108,32 @@ using System.Reflection;
     }
 
     [TestMethod]
+    public void ShouldFailWhenARequestedTestProjectCanNotBeAnalyzed()
+    {
+        // the other test project is fine, so the run would go on and report the mutants without this one's tests
+        var lostTestProject = Path.Combine(_filesystemRoot, "TestProject2", "LostProject.csproj");
+        var fileSystem = BuildMockFileSystem(new Dictionary<string, MockFileData>
+            {
+                { lostTestProject, new MockFileData(_defaultTestProjectFileContents) },
+            });
+        var options = new StrykerOptions
+        {
+            ProjectPath = _sourcePath,
+            TestProjects = [_testProjectFilePath, lostTestProject]
+        };
+        BuildBuildAnalyzerMock(new Dictionary<string, IProjectAnalyzer>
+        {
+            { "MyProject", SourceProjectAnalyzerMock(_sourceProjectFilePath, []).Object },
+            { "MyProject.UnitTests", TestProjectAnalyzerMock(_testProjectFilePath, _sourceProjectFilePath, ["netcoreapp2.1"]).Object },
+            { "MyProject.UnitTests2", TestProjectAnalyzerMock(lostTestProject, null, ["netcoreapp2.1"], success: false).Object }
+        });
+
+        var action = () => BuildTestResolver(fileSystem).ResolveSourceProjectInfos(options);
+
+        action.ShouldThrow<InputException>().Message.ShouldContain("LostProject.csproj");
+    }
+
+    [TestMethod]
     public void ShouldHandleTestProjectsWithMultipleTargets()
     {
         // Arrange

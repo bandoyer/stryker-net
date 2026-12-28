@@ -46,6 +46,7 @@ public class MicrosoftTestingPlatformRunner : IDisposable
     private readonly IStrykerOptions? _options;
     private readonly object _serverLock = new();
     private readonly HashSet<string> _initializedPerTestFiles = new();
+    private readonly HashSet<string> _reportedUnexpectedTests = new();
     private readonly Dictionary<string, int> _perTestEpochCounters = new();
     private readonly Dictionary<string, OncePerProcessCoverage> _oncePerProcessCoverage = new();
     private readonly ConcurrentDictionary<string, byte> _testsFailedDuringCoverage = new();
@@ -60,6 +61,11 @@ public class MicrosoftTestingPlatformRunner : IDisposable
     /// Exposed for unit testing.
     /// </summary>
     internal Func<string, bool> SupportsNativeTestCaseFilter { get; init; } = DefaultTestServerConnectionFactory.SupportsTestCaseFilter;
+
+    /// <summary>
+    /// Creates the connections to the test hosts, or null for the default ones. Exposed for unit testing.
+    /// </summary>
+    internal ITestServerConnectionFactory? ConnectionFactory { get; init; }
 
     /// <summary>
     /// Path of the mutant-id control file this runner shares with its test hosts. Exposed for unit testing.
@@ -946,7 +952,7 @@ public class MicrosoftTestingPlatformRunner : IDisposable
         }
 
         var environmentVariables = BuildEnvironmentVariables(assembly);
-        var server = new AssemblyTestServer(assembly, environmentVariables, _logger, RunnerId, _options);
+        var server = new AssemblyTestServer(assembly, environmentVariables, _logger, RunnerId, _options, ConnectionFactory);
 
         var started = await server.StartAsync().ConfigureAwait(false);
         if (!started)
@@ -963,10 +969,13 @@ public class MicrosoftTestingPlatformRunner : IDisposable
     }
 
     /// <summary>
-    /// Force-stops and removes the server for the given assembly so the next run starts a fresh one.
-    /// Used after a run fails because the test host crashed and tore down the RPC connection.
+    /// Stops and removes the server for the given assembly so the next run starts a fresh one.
     /// </summary>
-    private async Task DiscardServerAsync(string assembly)
+    /// <param name="assembly">The test assembly the server runs.</param>
+    /// <param name="force">Kills the host and every process it started. Needed when the host crashed or hangs. A
+    /// healthy host has to exit by itself: a process it started can be a service that other test hosts are using,
+    /// such as a database server that starts on first use, and killing it fails their tests whatever the mutant.</param>
+    private async Task DiscardServerAsync(string assembly, bool force = true)
     {
         AssemblyTestServer? server;
         lock (_serverLock)
@@ -977,7 +986,7 @@ public class MicrosoftTestingPlatformRunner : IDisposable
 
         if (server is not null)
         {
-            await server.StopAsync(force: true).ConfigureAwait(false);
+            await server.StopAsync(force).ConfigureAwait(false);
         }
     }
 
@@ -1391,15 +1400,18 @@ public class MicrosoftTestingPlatformRunner : IDisposable
             return await RunAssemblyTestsOnHostAsync(assembly, testUidFilter, timeout).ConfigureAwait(false);
         }
 
-        await DiscardServerAsync(assembly).ConfigureAwait(false);
+        await DiscardServerAsync(assembly, force: false).ConfigureAwait(false);
+        var completed = false;
         try
         {
-            return await RunAssemblyTestsOnHostAsync(assembly, testUidFilter, timeout).ConfigureAwait(false);
+            var run = await RunAssemblyTestsOnHostAsync(assembly, testUidFilter, timeout).ConfigureAwait(false);
+            completed = !run.TimedOut;
+            return run;
         }
         finally
         {
-            // also ends the tests a timed out run left behind
-            await DiscardServerAsync(assembly).ConfigureAwait(false);
+            // a timed out run left tests behind that only a kill ends
+            await DiscardServerAsync(assembly, force: !completed).ConfigureAwait(false);
         }
     }
 
@@ -1514,6 +1526,16 @@ public class MicrosoftTestingPlatformRunner : IDisposable
             var perTestDuration = finishedTests.Count > 0
                 ? TimeSpan.FromTicks(duration.Ticks / finishedTests.Count)
                 : TimeSpan.Zero;
+
+            foreach (var unexpectedTest in finishedTests.Where(tr => !_testDescriptions.ContainsKey(tr.Node.Uid)))
+            {
+                if (_reportedUnexpectedTests.Add(unexpectedTest.Node.Uid))
+                {
+                    _logger.LogWarning(
+                        "{RunnerId}: Test run encountered an unexpected test case ({DisplayName}) that was not found during discovery, mutation tests may be inaccurate. Disable coverage analysis if you have doubts.",
+                        RunnerId, unexpectedTest.Node.DisplayName);
+                }
+            }
 
             foreach (var testResult in finishedTests.Where(tr => _testDescriptions.ContainsKey(tr.Node.Uid)))
             {

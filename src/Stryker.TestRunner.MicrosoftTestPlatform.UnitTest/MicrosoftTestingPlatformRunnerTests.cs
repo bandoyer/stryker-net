@@ -35,6 +35,9 @@ public class MicrosoftTestingPlatformRunnerTests
     private MicrosoftTestingPlatformRunner CreateRunner(int id = 0) =>
         new(id, _testsByAssembly, _testDescriptions, _testSet, _discoveryLock, NullLogger.Instance);
 
+    private MicrosoftTestingPlatformRunner CreateRunner(ITestServerConnectionFactory connectionFactory) =>
+        new(0, _testsByAssembly, _testDescriptions, _testSet, _discoveryLock, NullLogger.Instance) { ConnectionFactory = connectionFactory };
+
     [TestMethod]
     public async Task DiscoverTestsAsync_ShouldReturnTrueWhenTestsAreDiscoveredAsync()
     {
@@ -482,9 +485,58 @@ public class MicrosoftTestingPlatformRunnerTests
         // no host can start for an assembly that does not exist, so the run itself fails
         var (result, _) = await runner.RunAssemblyTestsInternalAsync(assembly, testUidFilter: null, timeout: null, onFreshHost: true);
 
-        processHandle.Verify(x => x.Kill(), Times.Once);
+        client.Verify(x => x.ExitAsync(true), Times.Once);
+        processHandle.Verify(x => x.Kill(), Times.Never);
         client.Verify(x => x.RunTestsAsync(It.IsAny<Func<TestNodeUpdate[], Task>>(), It.IsAny<TestNode[]?>(), It.IsAny<CancellationToken>()), Times.Never);
         runner._assemblyServers.ShouldNotContainKey(assembly);
+        result.FailingTests.IsEveryTest.ShouldBeTrue();
+    }
+
+    [TestMethod, Timeout(5000)]
+    public async Task RunAssemblyTestsInternalAsync_LetsTheHostExit_WhenTheRunCompletes()
+    {
+        // Killing the host also kills what it started, such as a database server that starts on first use. The
+        // hosts testing other mutants at that moment use it too, and would report their mutants as killed.
+        var (client, processHandle, factory) = CreateHost("test.dll");
+        using var runner = CreateRunner(factory.Object);
+
+        var (_, timedOut) = await runner.RunAssemblyTestsInternalAsync("test.dll", testUidFilter: null, onFreshHost: true);
+
+        timedOut.ShouldBeFalse();
+        client.Verify(x => x.ExitAsync(true), Times.Once);
+        processHandle.Verify(x => x.Kill(), Times.Never);
+        runner._assemblyServers.ShouldBeEmpty();
+    }
+
+    [TestMethod, Timeout(5000)]
+    public async Task RunAssemblyTestsInternalAsync_KillsTheHost_WhenTheRunTimesOut()
+    {
+        var (client, processHandle, factory) = CreateHost("test.dll");
+        client.Setup(x => x.RunTestsAsync(It.IsAny<Func<TestNodeUpdate[], Task>>(), It.IsAny<TestNode[]?>(), It.IsAny<CancellationToken>()))
+            .Returns((Func<TestNodeUpdate[], Task> _, TestNode[]? _, CancellationToken token) => Task.Delay(Timeout.Infinite, token));
+        using var runner = CreateRunner(factory.Object);
+
+        var (_, timedOut) = await runner.RunAssemblyTestsInternalAsync(
+            "test.dll", testUidFilter: null, TimeSpan.FromMilliseconds(50), onFreshHost: true);
+
+        timedOut.ShouldBeTrue();
+        processHandle.Verify(x => x.Kill(), Times.Once);
+        client.Verify(x => x.ExitAsync(It.IsAny<bool>()), Times.Never);
+    }
+
+    [TestMethod, Timeout(5000)]
+    public async Task RunAssemblyTestsInternalAsync_KillsTheHost_WhenItCrashes()
+    {
+        var (client, processHandle, factory) = CreateHost("test.dll");
+        client.Setup(x => x.RunTestsAsync(It.IsAny<Func<TestNodeUpdate[], Task>>(), It.IsAny<TestNode[]?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("connection closed"));
+        using var runner = CreateRunner(factory.Object);
+
+        var (result, _) = await runner.RunAssemblyTestsInternalAsync("test.dll", testUidFilter: null, onFreshHost: true);
+
+        // the crashed host and the one that replaced it for the second attempt
+        processHandle.Verify(x => x.Kill(), Times.Exactly(2));
+        client.Verify(x => x.ExitAsync(It.IsAny<bool>()), Times.Never);
         result.FailingTests.IsEveryTest.ShouldBeTrue();
     }
 
@@ -530,6 +582,15 @@ public class MicrosoftTestingPlatformRunnerTests
     private static async Task<(Mock<ITestingPlatformClient> Client, Mock<IProcessHandle> ProcessHandle)> AddWarmServerAsync(
         MicrosoftTestingPlatformRunner runner, string assembly)
     {
+        var (client, processHandle, factory) = CreateHost(assembly);
+        var server = new AssemblyTestServer(assembly, [], NullLogger.Instance, "test-runner", connectionFactory: factory.Object);
+        await server.StartAsync();
+        runner._assemblyServers[assembly] = server;
+        return (client, processHandle);
+    }
+
+    private static (Mock<ITestingPlatformClient> Client, Mock<IProcessHandle> ProcessHandle, Mock<ITestServerConnectionFactory> Factory) CreateHost(string assembly)
+    {
         var client = new Mock<ITestingPlatformClient>();
         client.Setup(x => x.InitializeAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         client.Setup(x => x.ExitAsync(true)).Returns(Task.CompletedTask);
@@ -544,10 +605,7 @@ public class MicrosoftTestingPlatformRunnerTests
         factory.Setup(x => x.CreateListener()).Returns((listener.Object, 12345));
         factory.Setup(x => x.StartProcess(assembly, 12345, It.IsAny<Dictionary<string, string?>>())).Returns(process.Object);
         factory.Setup(x => x.CreateClient(It.IsAny<TcpClient>(), It.IsAny<IProcessHandle>(), It.IsAny<ILogger>())).Returns(client.Object);
-        var server = new AssemblyTestServer(assembly, [], NullLogger.Instance, "test-runner", connectionFactory: factory.Object);
-        await server.StartAsync();
-        runner._assemblyServers[assembly] = server;
-        return (client, processHandle);
+        return (client, processHandle, factory);
     }
 
     [TestMethod, Timeout(1000)]
@@ -1010,6 +1068,48 @@ public class MicrosoftTestingPlatformRunnerTests
         result.TimedOutTests.GetIdentifiers().ShouldBe(["timed-out"]);
         result.ExecutedTests.GetIdentifiers()
             .ShouldBe(["passed", "skipped", "failed", "error", "timed-out", "cancelled"], ignoreOrder: true);
+    }
+
+    [TestMethod, Timeout(1000)]
+    public void BuildTestRunResult_WarnsOnce_ForAnUnexpectedTest()
+    {
+        var logger = new Mock<ILogger>();
+        using var runner = new MicrosoftTestingPlatformRunner(0, _testsByAssembly, _testDescriptions, _testSet, _discoveryLock, logger.Object);
+        var known = new TestNode("known", "known", "test", TestNodeStates.Passed);
+        _testDescriptions["known"] = new MtpTestDescription(known);
+        TestNodeUpdate[] updates = [new(known, "root"), Update("unexpected", TestNodeStates.Passed)];
+
+        runner.BuildTestRunResult(updates, totalDiscoveredTests: 2, duration: TimeSpan.FromMilliseconds(10));
+        runner.BuildTestRunResult(updates, totalDiscoveredTests: 2, duration: TimeSpan.FromMilliseconds(10));
+
+        logger.Verify(
+            l => l.Log(
+                LogLevel.Warning,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((state, _) => $"{state}".Contains("unexpected test case (unexpected)")),
+                null,
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once);
+    }
+
+    [TestMethod, Timeout(1000)]
+    public void BuildTestRunResult_DoesNotWarn_WhenEveryTestWasDiscovered()
+    {
+        var logger = new Mock<ILogger>();
+        using var runner = new MicrosoftTestingPlatformRunner(0, _testsByAssembly, _testDescriptions, _testSet, _discoveryLock, logger.Object);
+        var known = new TestNode("known", "known", "test", TestNodeStates.Passed);
+        _testDescriptions["known"] = new MtpTestDescription(known);
+
+        runner.BuildTestRunResult([new TestNodeUpdate(known, "root")], totalDiscoveredTests: 1, duration: TimeSpan.FromMilliseconds(10));
+
+        logger.Verify(
+            l => l.Log(
+                LogLevel.Warning,
+                It.IsAny<EventId>(),
+                It.IsAny<It.IsAnyType>(),
+                It.IsAny<Exception?>(),
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Never);
     }
 
     [TestMethod, Timeout(1000)]

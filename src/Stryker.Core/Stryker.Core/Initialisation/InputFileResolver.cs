@@ -152,11 +152,29 @@ public class InputFileResolver(
             p => ShouldScanProjectInSingleProjectMode(p, normalizedProjectUnderTestNameFilter, testProjectFileNames));
         // we match test projects to mutable projects
         var (findMutableAnalyzerResults, orphans) = ExtractMutableProjectTrees(analyzedProjects, options);
+        if (testProjectsSpecified)
+        {
+            ThrowIfTestProjectIsLost(analyzedProjects.Where(p => testProjectFileNames.Contains(p.ProjectFileName)), findMutableAnalyzerResults);
+        }
 
         var result = AnalyzeAndIdentifyProjects(options, findMutableAnalyzerResults, orphans);
         result = SelectSingleProject(normalizedProjectUnderTestNameFilter, result, targetProjectMode, testProjectFileNames);
         ThrowIfUnityTestProject(result);
         return result;
+    }
+
+    // Without one of the requested test projects, the mutants only it covers would be reported as not covered.
+    private static void ThrowIfTestProjectIsLost(IEnumerable<ProjectSimulatedBuildWrapper> requestedTestProjects, List<MutableProjectTree> mutableProjects)
+    {
+        var usedAnalyses = mutableProjects.SelectMany(p => p.Targets).SelectMany(t => t.TestProjects).ToHashSet();
+        var lostProjects = requestedTestProjects
+            .Where(p => !p.AnalyzerLastResults.Any(r => r.IsValid() || usedAnalyses.Contains(r)))
+            .Select(p => p.ProjectFileName).ToList();
+        if (lostProjects.Count > 0)
+        {
+            throw new InputException($"Failed to analyze requested test project(s): {string.Join(", ", lostProjects)}.",
+                "Results without them would be incomplete. Make sure they build, or use the --diag option to get the analysis details.");
+        }
     }
 
     private static void ThrowIfUnityTestProject(IEnumerable<SourceProjectInfo> projects)
