@@ -5,8 +5,10 @@ using System.IO.Abstractions;
 using System.IO.Abstractions.TestingHelpers;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using Buildalyzer;
 using Buildalyzer.Environment;
+using Microsoft.Build.Framework;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -1131,6 +1133,99 @@ using System.Reflection;
         var action = () => BuildTestResolver(fileSystem).ResolveSourceProjectInfos(options);
 
         action.ShouldThrow<InputException>().Message.ShouldContain("LostProject.csproj");
+    }
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "no restore needed")]
+    [DataRow(false, DisplayName = "restore needed")]
+    public void ShouldAnalyzeProjectsInParallelButRestoreThemOneAtATime(bool alreadyRestored)
+    {
+        var secondTestProject = Path.Combine(_filesystemRoot, "TestProject2", "OtherProject.csproj");
+        var fileSystem = BuildMockFileSystem(new Dictionary<string, MockFileData>
+            {
+                { secondTestProject, new MockFileData(_defaultTestProjectFileContents) },
+            });
+        var options = new StrykerOptions
+        {
+            ProjectPath = _sourcePath,
+            Concurrency = 2,
+            TestProjects = [_testProjectFilePath, secondTestProject]
+        };
+        using var bothAnalysesStarted = new Barrier(2);
+        var analysesOverlapped = true;
+        var restoreCount = 0;
+        var runningRestores = 0;
+        var restoresOverlapped = false;
+
+        Mock<IProjectAnalyzer> TestProject(string path)
+        {
+            var restored = alreadyRestored;
+            var mock = BuildProjectAnalyzerMock(path, [], new() { { "IsTestProject", "True" }, { "Language", "C#" } },
+                [_sourceProjectFilePath], success: () => restored);
+            var results = mock.Object.Build();
+            mock.Setup(x => x.Build(It.IsAny<EnvironmentOptions>())).Returns((EnvironmentOptions env) =>
+            {
+                if (!env.Restore)
+                {
+                    if (!bothAnalysesStarted.SignalAndWait(TimeSpan.FromSeconds(10)))
+                    {
+                        analysesOverlapped = false;
+                    }
+                    return results;
+                }
+
+                Interlocked.Increment(ref restoreCount);
+                if (Interlocked.Increment(ref runningRestores) > 1)
+                {
+                    restoresOverlapped = true;
+                }
+                Thread.Sleep(200);
+                Interlocked.Decrement(ref runningRestores);
+                restored = true;
+                return results;
+            });
+            return mock;
+        }
+
+        BuildBuildAnalyzerMock(new Dictionary<string, IProjectAnalyzer>
+        {
+            { "MyProject", SourceProjectAnalyzerMock(_sourceProjectFilePath, []).Object },
+            { "MyProject.UnitTests", TestProject(_testProjectFilePath).Object },
+            { "MyProject.UnitTests2", TestProject(secondTestProject).Object }
+        });
+
+        var result = BuildTestResolver(fileSystem).ResolveSourceProjectInfos(options).SourceProjectInfos.First();
+
+        result.TestProjectsInfo.TestProjects.Count().ShouldBe(2);
+        analysesOverlapped.ShouldBeTrue();
+        restoreCount.ShouldBe(alreadyRestored ? 0 : 2);
+        restoresOverlapped.ShouldBeFalse();
+    }
+
+    [TestMethod]
+    public void ShouldLogBuildErrorPositionsWithoutTheirMessagesWhenAnalysisFails()
+    {
+        var fileSystem = BuildMockFileSystem(null);
+        var testProject = TestProjectAnalyzerMock(_testProjectFilePath, null, ["net10.0"], success: false);
+        Mock.Get(testProject.Object.Build()).Setup(x => x.BuildEventArguments).Returns(
+        [
+            new BuildErrorEventArgs(null, "NU1301", "/private/App.csproj", 0, 0, 0, 0, "https://user:secret@feed.test", null, null),
+            new BuildErrorEventArgs(null, null, "/sdk/NuGet.targets", 196, 5, 0, 0, "secret", null, null)
+        ]);
+        BuildBuildAnalyzerMock(new Dictionary<string, IProjectAnalyzer>
+        {
+            { "MyProject", SourceProjectAnalyzerMock(_sourceProjectFilePath, []).Object },
+            { "MyProject.UnitTests", testProject.Object }
+        });
+        var logger = new CaptureLogger<InputFileResolver>();
+        var target = new InputFileResolver(fileSystem, BuildalyzerProviderMock.Object, _nugetMock.Object, this, logger);
+
+        var action = () => target.ResolveSourceProjectInfos(_options);
+
+        action.ShouldThrow<InputException>();
+        logger.Entries.ShouldContain(e => e.Level == LogLevel.Warning
+            && e.Message.Contains("2 distinct error(s): NU1301 at App.csproj(0,0), error without code at NuGet.targets(196,5)."));
+        logger.Entries.ShouldNotContain(e => e.Message.Contains("secret") || e.Message.Contains("private"));
     }
 
     [TestMethod]

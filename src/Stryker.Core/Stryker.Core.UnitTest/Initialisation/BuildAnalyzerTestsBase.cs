@@ -324,6 +324,7 @@ public class BuildAnalyzerTestsBase : TestBase, ISolutionProvider
         var sourceProjectAnalyzerResultsMock = new Mock<IAnalyzerResults>(MockBehavior.Strict);
         sourceProjectAnalyzerResultsMock.Setup(x => x.OverallSuccess).Returns(() => analyzerResults.All(r => r.Succeeded));
         sourceProjectAnalyzerResultsMock.Setup(x => x.Results).Returns(analyzerResults);
+        sourceProjectAnalyzerResultsMock.Setup(x => x.BuildEventArguments).Returns([]);
         sourceProjectAnalyzerResultsMock.Setup(x => x.Count).Returns(analyzerResults.Count);
         sourceProjectAnalyzerResultsMock.Setup(x => x.GetEnumerator()).Returns(() => analyzerResults.GetEnumerator());
         return sourceProjectAnalyzerResultsMock.Object;

@@ -5,8 +5,10 @@ using System.Linq;
 using System.Text;
 using Buildalyzer;
 using Buildalyzer.Environment;
+using Microsoft.Build.Framework;
 using Microsoft.Extensions.Logging;
 using Stryker.Utilities.Buildalyzer;
+using ILogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace Stryker.Core.Initialisation;
 
@@ -104,8 +106,21 @@ public class ProjectSimulatedBuildWrapper
         _buildLogger.GetStringBuilder().Clear();
 
         var env = GetBuildalyzerEnvironmentOptions(withRestore);
-        AnalyzerLastResults = forceFramework ? _analyzer.Build(_framework, env) : _analyzer.Build(env);
+        AnalyzerLastResults = withRestore ? _projectsTracker.RunRestore(Build) : Build();
         return AnalyzerLastResults;
+
+        IAnalyzerResults Build() => forceFramework ? _analyzer.Build(_framework, env) : _analyzer.Build(env);
+    }
+
+    /// <summary>
+    /// Lists the code and position of the errors reported by the last build. Their messages are left out as they may contain secrets.
+    /// </summary>
+    public IReadOnlyList<string> GetBuildErrors()
+    {
+        var events = AnalyzerLastResults.BuildEventArguments;
+        return events.IsDefaultOrEmpty ? [] : [.. events.OfType<BuildErrorEventArgs>()
+            .Select(e => $"{(string.IsNullOrEmpty(e.Code) ? "error without code" : e.Code)} at {Path.GetFileName(e.File)}({e.LineNumber},{e.ColumnNumber})")
+            .Distinct()];
     }
 
     /// <summary>

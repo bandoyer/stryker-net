@@ -439,6 +439,8 @@ public class InputFileResolver(
         }
     }
 
+    private const int MaxLoggedBuildErrors = 5;
+
     // analyze a single project with retry attempts if needed, and return the analyzer results
     private void AnalyzeSingleProject(ProjectSimulatedBuildWrapper project, IStrykerOptions options)
     {
@@ -495,6 +497,12 @@ public class InputFileResolver(
             "Analysis of project {ProjectFilePath} failed for all frameworks ({FrameworkList}).",
             projectLogName, string.Join(',', project.FailedFrameworks));
 
+        var buildErrors = project.GetBuildErrors();
+        if (buildErrors.Count > 0)
+        {
+            _logger.LogWarning("The simulated build of project {ProjectFilePath} reported {Count} distinct error(s): {Errors}.",
+                projectLogName, buildErrors.Count, string.Join(", ", buildErrors.Take(MaxLoggedBuildErrors)));
+        }
     }
 
     private (List<MutableProjectTree>, List<ProjectSimulatedBuildWrapper>) ExtractMutableProjectTrees(
