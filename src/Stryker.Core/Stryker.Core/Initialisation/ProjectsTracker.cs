@@ -125,6 +125,15 @@ public class ProjectsTracker
         }
     }
 
+    // Restoring a project also writes the obj files of the projects it references, so two restores can conflict.
+    internal T RunRestore<T>(Func<T> restore)
+    {
+        lock (_lock)
+        {
+            return restore();
+        }
+    }
+
     private string MsBuildPath(IEnumerable<IAnalyzerResult> results) => string.IsNullOrEmpty(_options.MsBuildPath) ? results.FirstOrDefault()?.MsBuildPath() : _options.MsBuildPath;
 
     internal void BuildSolution(IInitialBuildProcess buildProcess, IEnumerable<IAnalyzerResult> results)
